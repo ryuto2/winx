@@ -23,6 +23,7 @@
 #include <Protocol/PciIo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/Usb2HostController.h>
+#include <Protocol/TegraUsbFallback.h>
 #include <Protocol/UsbIo.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/Utc/Tegra210/PinMux.h>
@@ -162,6 +163,15 @@
 #define R290_ID_OVERRIDE_MASK (0xFU << 18)
 #define R290_ID_OVERRIDE_GROUNDED 0U
 #define R288_HOST_POLLS 10       // R378: was 30; hot-plug is handled in Windows now
+#ifdef SWITCH_FAST_INIT
+// --fast-init: sample the BM92T every 100 ms for 3 s instead of every 1 s for 10 s (reads only; the 3-sample
+// stability rule is unchanged, so a source/sink that is attached is accepted after ~0.3 s). Untested on hardware.
+#define UPA_HOST_POLLS    30
+#define UPA_POLL_STALL_US 100000
+#else
+#define UPA_HOST_POLLS    R288_HOST_POLLS
+#define UPA_POLL_STALL_US 1000000
+#endif
 #define R288_HOST_STREAK 3
 #define XUSB_HCD_BASE   0x70090000UL
 #define XUSB_FPCI_BASE  0x70098000UL
@@ -2679,8 +2689,11 @@ STATIC BOOLEAN R362ProductionAttach (volatile UINT32 *Hcd, UINT32 OpBase,
          Status, Usb2Hc != NULL ? L"INSTALLED" : L"MISSING",
          Hcd[OpBase + 0x00 / 4], Hcd[OpBase + 0x04 / 4],
          Hcd[OpBase + (0x400 + 0x10 * 4) / 4]);
-  mR362Attached = (Usb2Hc != NULL);
+  mR362Attached = (Usb2Hc != NULL) &&
+                  ((Hcd[OpBase + 0x00 / 4] & 1U) != 0) &&
+                  ((Hcd[OpBase + 0x04 / 4] & ((1U << 0) | (1U << 2) | (1U << 11) | (1U << 12))) == 0);
   if (mR362Attached) {
+    Print (L"XhciDxeTegra operational: USB2_HC installed and controller RUNNING. EHCI fallback stays idle.\r\n");
     R389ShowXhciToOs ();
     mR300Gate = R300_GATE_DONE;
     mR362StatusRound = 0;
@@ -2688,8 +2701,45 @@ STATIC BOOLEAN R362ProductionAttach (volatile UINT32 *Hcd, UINT32 OpBase,
                                       R362UsbStatus, NULL, &mR362StatusEvent))) {
       gBS->SetTimer (mR362StatusEvent, TimerPeriodic, 5ULL * 1000ULL * 1000ULL * 10ULL);
     }
+  } else {
+    Print (L"XhciDxeTegra failed operational check: USB2_HC=%u USBCMD=%08x USBSTS=%08x.\r\n",
+           Usb2Hc != NULL, Hcd[OpBase + 0x00 / 4], Hcd[OpBase + 0x04 / 4]);
+    if (Usb2Hc != NULL) {
+      EFI_STATUS DisconnectStatus;
+      DisconnectStatus = gBS->DisconnectController (Controller, NULL, NULL);
+      Print (L"XhciDxeTegra disconnect after failed RUN check: %r\r\n", DisconnectStatus);
+    }
   }
   return mR362Attached;
+}
+
+STATIC
+EFI_STATUS
+R362ActivateEhciFallback (
+  VOID
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_HANDLE                       Controller;
+  TEGRA_USB_FALLBACK_PROTOCOL      *Fallback;
+
+  Print (L"USB fallback: XhciDxeTegra did not become operational; activating EhciDxeTegra.\r\n");
+  Status = gBS->LocateProtocol (&gTegraUsbFallbackProtocolGuid, NULL, (VOID **)&Fallback);
+  if (EFI_ERROR (Status) || (Fallback == NULL) || (Fallback->StartEhci == NULL)) {
+    Print (L"USB fallback unavailable: Tegra EHCI fallback protocol missing: %r\r\n", Status);
+    return EFI_NOT_FOUND;
+  }
+
+  Controller = NULL;
+  Status = Fallback->StartEhci (Fallback, &Controller);
+  if (EFI_ERROR (Status) || (Controller == NULL)) {
+    Print (L"USB fallback failed: EhciDxeTegra activation status=%r controller=%p\r\n",
+           Status, Controller);
+    return EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
+  }
+
+  Print (L"USB fallback active: EhciDxeTegra owns USB1 controller %p.\r\n", Controller);
+  return EFI_SUCCESS;
 }
 
 STATIC VOID RunR242XhciCapabilityAudit (BOOLEAN TransferOnly, BOOLEAN StartFalcon,
@@ -2953,7 +3003,12 @@ STATIC VOID RunR242XhciCapabilityAudit (BOOLEAN TransferOnly, BOOLEAN StartFalco
                                            (Hcd[0] & 0xFFU) / 4U : 0,
                                            &BindingSafeToRestore);
           if (!BindingSafeToRestore) {
-            Print (L"R362 XUSB left running for XhciDxe; R243 restore skipped.\r\n");
+            if (FalconOk) {
+              Print (L"R362 XUSB left running for XhciDxeTegra; R243 restore skipped.\r\n");
+            } else {
+              Print (L"R362 XhciDxeTegra failed after controller registration; R243 restore skipped.\r\n");
+              R362ActivateEhciFallback ();
+            }
             return;
           }
         } else if (FalconOk && UefiBinding) {
@@ -3974,7 +4029,7 @@ STATIC UINTN R390UartEvent (UINT8 *Buf, UINTN Max, UINTN TimeoutMs) {
 #define CAR_CLK_SOURCE_APE   0x6C0U
 
 STATIC BOOLEAN mR395CodecAnswers;
-STATIC BOOLEAN mLiteAudioProfile;
+STATIC BOOLEAN mNxCodecProfile;
 STATIC BOOLEAN mWinXAudioPathReady;
 STATIC BOOLEAN mWinXAudioProtocolInstalled;
 STATIC BOOLEAN mWinXAudioWriteActive;
@@ -4160,12 +4215,12 @@ STATIC BOOLEAN R395CodecSetup (VOID) {
   };
   // Switchroot's NX init_list retains BIAS_CUR3 bit 15 and programs the
   // class-D tuning/bias registers omitted by the generic upstream sequence.
-  STATIC CONST UINT16 LitePrivate[][2] = {
+  STATIC CONST UINT16 NxPrivate[][2] = {
     { 0x1D, 0x0347 }, { 0x3D, 0x3600 }, { 0x12, 0x0AA8 }, { 0x14, 0x8AAA },
     { 0x20, 0x6110 }, { 0x21, 0xE0E0 }, { 0x23, 0x1804 },
   };
-  CONST UINT16 (*Init)[2] = mLiteAudioProfile ? LitePrivate : Private;
-  UINTN InitCount = mLiteAudioProfile ? ARRAY_SIZE (LitePrivate) : ARRAY_SIZE (Private);
+  CONST UINT16 (*Init)[2] = mNxCodecProfile ? NxPrivate : Private;
+  UINTN InitCount = mNxCodecProfile ? ARRAY_SIZE (NxPrivate) : ARRAY_SIZE (Private);
   BOOLEAN Ok = TRUE;
   UINTN Index;
 
@@ -4287,6 +4342,11 @@ STATIC BOOLEAN R395AudioTone (BOOLEAN PlayTone) {
            Car[CAR_CLK_SOURCE_D_AUDIO / 4], Pmc[PMC_CLAMP_STATUS / 4]);
     Started = R379ClockOn (CAR_CLK_OUT_ENB_V, CAR_RST_DEVICES_V, CAR_CLK_ENB_V_SET, CAR_RST_DEV_V_SET,
                            CAR_RST_DEV_V_CLR, CLK_V_D_AUDIO_BIT, CAR_CLK_SOURCE_D_AUDIO, 0xC0000000U);
+    // APE (CLK_Y bit 6) and APB2APE (CLK_V bit 11) clocks, needed before any APE
+    // register access. InitializeB01Audio already enables both.
+    Car[0x29C / 4] = CLK_Y_APE_BIT;               // CLK_ENB_Y_SET
+    Car[CAR_CLK_ENB_V_SET / 4] = 1U << 11;        // APB2APE
+    gBS->Stall (10);
     if ((Car[CAR_RST_DEVICES_Y / 4] & CLK_Y_APE_BIT) != 0) {
       Car[CAR_RST_DEV_Y_CLR / 4] = CLK_Y_APE_BIT;
       gBS->Stall (10);
@@ -4309,9 +4369,9 @@ STATIC BOOLEAN R395AudioTone (BOOLEAN PlayTone) {
 
   // DAP1 pins to I2S1 (function 0), Tegra drives SCLK, FS and DOUT.
   // Switchroot's Vali pinmux uses no pull/input on the driven DAP1 pins.
-  Pin[PINMUX_DAP1_FS / 4] = mLiteAudioProfile ? 0 : PINMUX_PULL_DOWN_BITS | PINMUX_INPUT_EN_BIT;
-  Pin[PINMUX_DAP1_SCLK / 4] = mLiteAudioProfile ? 0 : PINMUX_PULL_DOWN_BITS | PINMUX_INPUT_EN_BIT;
-  Pin[PINMUX_DAP1_DOUT / 4] = mLiteAudioProfile ? 0 : PINMUX_PULL_DOWN_BITS;
+  Pin[PINMUX_DAP1_FS / 4] = mNxCodecProfile ? 0 : PINMUX_PULL_DOWN_BITS | PINMUX_INPUT_EN_BIT;
+  Pin[PINMUX_DAP1_SCLK / 4] = mNxCodecProfile ? 0 : PINMUX_PULL_DOWN_BITS | PINMUX_INPUT_EN_BIT;
+  Pin[PINMUX_DAP1_DOUT / 4] = mNxCodecProfile ? 0 : PINMUX_PULL_DOWN_BITS;
   Pin[PINMUX_DAP1_DIN / 4] = PINMUX_PULL_DOWN_BITS | PINMUX_TRISTATE_BIT | PINMUX_INPUT_EN_BIT;
   R366GpioSet (GPIO_PB_OFFSET, GPIO_CNF, 0, FALSE);
   R366GpioSet (GPIO_PB_OFFSET, GPIO_CNF, 1, FALSE);
@@ -4519,7 +4579,7 @@ STATIC EFI_STATUS InstallWinXAudioOutputProtocol (VOID) {
 
 // Audio-only entry for the Hekate HDH-001 profile. Reuse the upstream codec,
 // I2S and headphone setup without running the Erista USB/CPU bring-up path.
-EFI_STATUS EFIAPI LiteAudioInitialize (EFI_HANDLE Image, EFI_SYSTEM_TABLE *SystemTable) {
+STATIC EFI_STATUS InitializeB01Audio (VOID) {
   volatile UINT32 *Car = (volatile UINT32 *)CAR_BASE;
   volatile UINT32 *Pmc = (volatile UINT32 *)PMC_BASE;
   UINT32 Power = 1U << PMC_PG_APE_BIT;
@@ -4527,7 +4587,7 @@ EFI_STATUS EFIAPI LiteAudioInitialize (EFI_HANDLE Image, EFI_SYSTEM_TABLE *Syste
   EFI_STATUS PadStatus;
 
   if ((MmioRead32 (0x70000804) & 0xFFF0) != 0x2120) return EFI_UNSUPPORTED;
-  mLiteAudioProfile = TRUE;
+  mNxCodecProfile = TRUE;
   PadStatus = LiteAudioPreparePads ();
   if (EFI_ERROR (PadStatus)) return PadStatus;
   // Follow the Hekate PMC power-up sequence. The Erista MBIST workaround is
@@ -4560,6 +4620,24 @@ EFI_STATUS EFIAPI LiteAudioInitialize (EFI_HANDLE Image, EFI_SYSTEM_TABLE *Syste
   if (!R395AudioTone (FALSE)) return EFI_DEVICE_ERROR;
   return InstallWinXAudioOutputProtocol ();
 }
+
+EFI_STATUS EFIAPI LiteAudioInitialize (EFI_HANDLE Image, EFI_SYSTEM_TABLE *SystemTable) {
+  (VOID)Image; (VOID)SystemTable;
+  return InitializeB01Audio ();
+}
+
+#ifdef SWITCH_B01_AUDIO
+#include "../../Platforms/Switch/SwitchBoardDetect.h"
+EFI_STATUS EFIAPI B01AudioInitialize (EFI_HANDLE Image, EFI_SYSTEM_TABLE *SystemTable) {
+  WINX_SWITCH_BOARD Board = WinxSwitchDetectBoard ().Board;
+  (VOID)Image; (VOID)SystemTable;
+  if (!WinxSwitchBuildMatchesBoard (Board) ||
+      (Board != WinxSwitchBoardIowa && Board != WinxSwitchBoardAula)) return EFI_UNSUPPORTED;
+  if ((MmioRead32 (CAR_BASE + 0x50) >> 28) != 5) return EFI_UNSUPPORTED;
+  // These boards share NX codec setup, I2S pins and 1.8 V pads in fixed Switchroot DTS.
+  return InitializeB01Audio ();
+}
+#endif
 
 STATIC BOOLEAN R390BluetoothPowerOn (VOID) {
   volatile UINT32 *Pin = (volatile UINT32 *)PINMUX_BASE;
@@ -4894,7 +4972,7 @@ STATIC BOOLEAN R363ConfigureSink (VOID) {
   return TRUE;
 }
 
-STATIC VOID EFIAPI RunTest (EFI_EVENT Event, VOID *Context) {
+STATIC VOID EFIAPI RunTestBody (EFI_EVENT Event, VOID *Context) {
   EFI_SYSTEM_TABLE *St = (EFI_SYSTEM_TABLE *)Context;
   volatile UINT32 *B = (volatile UINT32 *)BASE_ADDR;
   UINT32 S = 0;
@@ -4996,7 +5074,7 @@ STATIC VOID EFIAPI RunTest (EFI_EVENT Event, VOID *Context) {
   }
   Print (L"BM92T source mode CONFIG1=%04x readback PASS.\r\n", TargetConfig1);
   Print (L"Waiting up to 30s: host = INSERT+SRC_MODE+OTG_INSERT, sink = INSERT+VSAFE+!SRC_MODE+!DFP (3 samples)...\r\n");
-  for (I = 0; I < R288_HOST_POLLS; ++I) {
+  for (I = 0; I < UPA_HOST_POLLS; ++I) {
     if (!R288Read16 (BM_STATUS1, &Status1, &S) ||
         !R288Read16 (BM_STATUS2, &Status2, &S) ||
         !R288Read16 (BM_DP_STATUS, &Dp, &S)) {
@@ -5031,7 +5109,7 @@ STATIC VOID EFIAPI RunTest (EFI_EVENT Event, VOID *Context) {
         break;
       }
     }
-    gBS->Stall (1000000);
+    gBS->Stall (UPA_POLL_STALL_US);
   }
   if (SinkGatePassed) {
     Print (L"Stable BM92T sink state (power source attached): charge path, no VBUS output.\r\n");
@@ -5083,6 +5161,9 @@ R363PathSetup:
     RunR244FirmwareLoadPlanAudit (4);
     if (!mR362Attached) {
       R295RestoreLinuxMatchedPath ();
+      if (XhciAttempted && mR362Production) {
+        R362ActivateEhciFallback ();
+      }
     }
   } else {
     Print (L"R295 SAFE STOP: path setup failed; xHCI window skipped.\r\n");
@@ -6175,15 +6256,74 @@ STATIC VOID R388PrintXusbState (VOID) {
          CpuCtl, Fpci[0xE4 / 4], Fpci[0xE8 / 4], Fpci[0xEC / 4], Fpci[0xF0 / 4]);
 }
 
+// Board bring-up handshake with the boot manager. The bring-up below runs from a timer event some time
+// after this driver loads. A boot started before it ran (forced early boot) was interrupted by it in the
+// middle of the OS loader and froze on the boot screen. The boot manager (PlatformBm.c) therefore waits for
+// the DONE protocol whenever STARTED is present. Both are marker protocols with a NULL interface.
+STATIC EFI_GUID  mBoardInitStartedGuid = { 0x1ccc74be, 0x5fea, 0x48bf, { 0x86, 0xfb, 0x5e, 0xe0, 0x16, 0xb5, 0x1f, 0xa2 } };
+STATIC EFI_GUID  mBoardInitDoneGuid    = { 0xa68b7eaf, 0x4665, 0x45b4, { 0xbb, 0x11, 0x18, 0x1c, 0xf6, 0xc7, 0xea, 0x83 } };
+
+#ifdef SWITCH_FAST_INIT
+// --fast-init: the bring-up prints a few hundred lines on a blue, cleared screen. Rendering them through the
+// GOP text console is slow and the blue screen is left behind. Point ConOut at a console that discards
+// everything while it runs, then put the real one back. The log is lost; build without --fast-init to see it.
+STATIC EFI_STATUS EFIAPI NullReset (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, IN BOOLEAN Ext) { return EFI_SUCCESS; }
+STATIC EFI_STATUS EFIAPI NullOut (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, IN CHAR16 *Str) { return EFI_SUCCESS; }
+STATIC EFI_STATUS EFIAPI NullTest (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, IN CHAR16 *Str) { return EFI_SUCCESS; }
+STATIC EFI_STATUS EFIAPI NullQuery (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, IN UINTN Mode, OUT UINTN *Cols, OUT UINTN *Rows) {
+  *Cols = 80; *Rows = 25; return (Mode == 0) ? EFI_SUCCESS : EFI_UNSUPPORTED;
+}
+STATIC EFI_STATUS EFIAPI NullSetMode (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, IN UINTN Mode) { return EFI_SUCCESS; }
+STATIC EFI_STATUS EFIAPI NullAttr (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, IN UINTN Attr) { return EFI_SUCCESS; }
+STATIC EFI_STATUS EFIAPI NullClear (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This) { return EFI_SUCCESS; }
+STATIC EFI_STATUS EFIAPI NullCursor (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, IN UINTN C, IN UINTN R) { return EFI_SUCCESS; }
+STATIC EFI_STATUS EFIAPI NullEnable (IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, IN BOOLEAN V) { return EFI_SUCCESS; }
+STATIC EFI_SIMPLE_TEXT_OUTPUT_MODE mNullMode = { 1, 0, 0, 0, 0, FALSE };
+STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL mNullConOut = {
+  NullReset, NullOut, NullTest, NullQuery, NullSetMode, NullAttr, NullClear, NullCursor, NullEnable, &mNullMode
+};
+#endif
+
+STATIC VOID EFIAPI RunTest (EFI_EVENT Event, VOID *Context) {
+  EFI_HANDLE  Handle = NULL;
+#ifdef SWITCH_FAST_INIT
+  EFI_SYSTEM_TABLE                 *St = (EFI_SYSTEM_TABLE *)Context;
+  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *RealOut = St->ConOut;
+
+  St->ConOut = &mNullConOut;
+#endif
+
+  RunTestBody (Event, Context);
+#ifdef SWITCH_FAST_INIT
+  St->ConOut = RealOut;
+#endif
+  gBS->InstallProtocolInterface (&Handle, &mBoardInitDoneGuid, EFI_NATIVE_INTERFACE, NULL);
+}
+
+// SWITCH_FAST_INIT (build.sh --fast-init): start the bring-up 0.5 s after load instead of 10 s.
+// Not tested on hardware: the 10 s delay may be there to let other drivers (XhciDxe, console) load first.
+#ifdef SWITCH_FAST_INIT
+#define UPA_START_DELAY_100NS  (5ULL * 1000ULL * 1000ULL)
+#else
+#define UPA_START_DELAY_100NS  (10ULL * 1000ULL * 1000ULL * 10ULL)
+#endif
+
 EFI_STATUS EFIAPI UsbPowerAuditEntryPoint (
   IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable) {
   EFI_STATUS E;
+  EFI_HANDLE StartedHandle = NULL;
   gBS->CreateEvent (EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_NOTIFY, R386MaskGpioIrq, NULL, &mR386ExitEvent);
   E = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK,
                         RunTest, SystemTable, &mStartEvent);
   if (EFI_ERROR (E)) return E;
-  E = gBS->SetTimer (mStartEvent, TimerRelative, 10ULL * 1000ULL * 1000ULL * 10ULL);
-  if (EFI_ERROR (E)) gBS->CloseEvent (mStartEvent);
+  gBS->InstallProtocolInterface (&StartedHandle, &mBoardInitStartedGuid, EFI_NATIVE_INTERFACE, NULL);
+  E = gBS->SetTimer (mStartEvent, TimerRelative, UPA_START_DELAY_100NS);
+  if (EFI_ERROR (E)) {
+    EFI_HANDLE  DoneHandle = NULL;
+
+    gBS->CloseEvent (mStartEvent);
+    gBS->InstallProtocolInterface (&DoneHandle, &mBoardInitDoneGuid, EFI_NATIVE_INTERFACE, NULL);   // nothing will run: do not make the boot manager wait
+  }
   return E;
 }
 
